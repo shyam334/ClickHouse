@@ -77,6 +77,7 @@ ProgressOption toProgressOption(std::string progress);
 std::istream& operator>> (std::istream & in, ProgressOption & progress);
 
 class InternalTextLogs;
+class PartitionedOutfile;
 class TerminalKeystrokeInterceptor;
 class WriteBufferFromFileDescriptor;
 struct Settings;
@@ -268,6 +269,7 @@ protected:
 
     /// Used to check certain things that are considered unsafe for the embedded client
     virtual bool isEmbeeddedClient() const = 0;
+    virtual bool supportsPartitionedOutfile() const { return false; }
 
     /// The setting that the `--format` option and the `format` config key are mirrored into.
     /// In `clickhouse-local`, `--format` has always set both the default input and the default output
@@ -476,6 +478,7 @@ protected:
 
     /// The user can specify to redirect query output to a file.
     std::unique_ptr<WriteBuffer> out_file_buf;
+    std::unique_ptr<PartitionedOutfile> partitioned_outfile;
     std::shared_ptr<IOutputFormat> output_format;
 
     /// The user could specify special file for server logs (stderr by default)

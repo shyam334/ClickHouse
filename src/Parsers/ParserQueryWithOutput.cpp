@@ -1,4 +1,6 @@
 #include <Parsers/ASTExplainQuery.h>
+#include <Parsers/ASTIdentifier.h>
+#include <Parsers/ExpressionElementParsers.h>
 #include <Parsers/ASTSelectWithUnionQuery.h>
 #include <Parsers/ASTSetQuery.h>
 #include <Parsers/ParserAlterQuery.h>
@@ -80,6 +82,7 @@ static bool parseCreateTokenQuery(IParser::Pos & pos, ASTPtr & query, Expected &
 
 bool ParserQueryWithOutput::parseImpl(Pos & pos, ASTPtr & node, Expected & expected)
 {
+    const char * query_begin = pos->begin;
     ParserShowTablesQuery show_tables_p;
     ParserShowColumnsQuery show_columns_p;
     ParserShowEnginesQuery show_engine_p;
@@ -138,12 +141,20 @@ bool ParserQueryWithOutput::parseImpl(Pos & pos, ASTPtr & node, Expected & expec
     /// FIXME: try to prettify this cast using `as<>()`
     auto & query_with_output = dynamic_cast<ASTQueryWithOutput &>(*query);
 
+    const auto outfile_begin = pos;
     ParserKeyword s_into_outfile(Keyword::INTO_OUTFILE);
     if (s_into_outfile.ignore(pos, expected))
     {
         ParserStringLiteral out_file_p;
         if (!out_file_p.parse(pos, query_with_output.out_file, expected))
             return false;
+
+        ASTPtr partition_column;
+        if (allow_partitioned_outfile && query->as<ASTSelectWithUnionQuery>() && ParserKeyword(Keyword::PARTITION_BY).ignore(pos, expected))
+        {
+            if (!ParserIdentifier().parse(pos, partition_column, expected))
+                return false;
+        }
 
         ParserKeyword s_append(Keyword::APPEND);
         if (s_append.ignore(pos, expected))
@@ -179,6 +190,15 @@ bool ParserQueryWithOutput::parseImpl(Pos & pos, ASTPtr & node, Expected & expec
                     return false;
                 query_with_output.children.push_back(query_with_output.compression_level);
             }
+        }
+
+        if (partition_column)
+        {
+            const auto clause = textBetween(outfile_begin, pos);
+            query_with_output.outfile_partition = ASTQueryWithOutput::OutfilePartition{
+                partition_column->as<ASTIdentifier &>().name(),
+                static_cast<size_t>(clause.data() - query_begin),
+                static_cast<size_t>(clause.data() + clause.size() - query_begin)};
         }
 
         query_with_output.children.push_back(query_with_output.out_file);

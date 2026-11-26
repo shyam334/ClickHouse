@@ -5,6 +5,7 @@
 #include <Parsers/IAST_fwd.h>
 
 #include <array>
+#include <optional>
 
 
 namespace DB
@@ -35,6 +36,15 @@ public:
     ASTPtr settings_ast;
     ASTPtr compression;
     ASTPtr compression_level;
+
+    /// Native client syntax. The offsets delimit the clause relative to the first query token.
+    struct OutfilePartition
+    {
+        String column;
+        size_t clause_begin;
+        size_t clause_end;
+    };
+    std::optional<OutfilePartition> outfile_partition;
 
     /// The output-option members in their canonical order, which matches the order in
     /// which `formatImpl` writes them: INTO OUTFILE (with COMPRESSION and LEVEL), then

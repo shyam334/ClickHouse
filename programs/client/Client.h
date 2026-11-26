@@ -42,6 +42,7 @@ protected:
     void processError(std::string_view query) const override;
 
     String getName() const override { return "client"; }
+    bool supportsPartitionedOutfile() const override { return true; }
 
     void printHelpMessage(const OptionsDescription & options_description) override;
 

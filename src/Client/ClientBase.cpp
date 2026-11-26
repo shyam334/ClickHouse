@@ -3,6 +3,7 @@
 
 #include <Client/ClientBase.h>
 #include <Client/ClientBaseHelpers.h>
+#include <Client/PartitionedOutfile.h>
 #include <Client/ClientSlashCommands.h>
 #include <Client/InternalTextLogs.h>
 #include <Client/LineReader.h>
@@ -777,7 +778,8 @@ ASTPtr ClientBase::parseQuery(const char *& pos, const char * end, const Setting
         else if (dialect == Dialect::trino)
             parser = std::make_unique<ParserTrinoQuery>(max_length, settings[Setting::max_parser_depth], settings[Setting::max_parser_backtracks], end, settings[Setting::enable_trino_dialect], settings[Setting::allow_settings_after_format_in_insert], settings[Setting::implicit_select]);
         else
-            parser = std::make_unique<ParserQuery>(end, settings[Setting::allow_settings_after_format_in_insert], settings[Setting::implicit_select]);
+            parser = std::make_unique<ParserQuery>(
+                end, settings[Setting::allow_settings_after_format_in_insert], settings[Setting::implicit_select], supportsPartitionedOutfile());
 
         if (is_interactive || ignore_error)
         {
@@ -900,31 +902,45 @@ void ClientBase::onData(Block & block, ASTPtr parsed_query)
     if (block.rows() == 0 || (query_fuzzer_runs != 0 && processed_rows_from_blocks >= 100))
         return;
 
-    try
+    if (partitioned_outfile)
     {
-        output_format->write(materializeBlock(
-            block,
-            !output_format->supportsSpecialSerializationKinds()));
-        written_first_block = true;
+        try
+        {
+            partitioned_outfile->write(block);
+            written_first_block = true;
+        }
+        catch (...)
+        {
+            local_format_error_happened = true;
+            throw LocalFormatError(getCurrentExceptionMessageAndPattern(print_stack_trace), getCurrentExceptionCode());
+        }
     }
-    catch (const NetException &)
+    else
     {
-        throw;
-    }
-    catch (const ErrnoException &)
-    {
-        throw;
-    }
-    catch (const Exception &)
-    {
-        //this is a bad catch. It catches too much cases unrelated to LocalFormatError
-        /// Catch client errors like NO_ROW_DELIMITER
-        local_format_error_happened = true;
-        throw LocalFormatError(getCurrentExceptionMessageAndPattern(print_stack_trace), getCurrentExceptionCode());
-    }
+        try
+        {
+            output_format->write(materializeBlock(block, !output_format->supportsSpecialSerializationKinds()));
+            written_first_block = true;
+        }
+        catch (const NetException &)
+        {
+            throw;
+        }
+        catch (const ErrnoException &)
+        {
+            throw;
+        }
+        catch (const Exception &)
+        {
+            //this is a bad catch. It catches too much cases unrelated to LocalFormatError
+            /// Catch client errors like NO_ROW_DELIMITER
+            local_format_error_happened = true;
+            throw LocalFormatError(getCurrentExceptionMessageAndPattern(print_stack_trace), getCurrentExceptionCode());
+        }
 
-    /// Received data block is immediately displayed to the user.
-    output_format->flush();
+        /// Received data block is immediately displayed to the user.
+        output_format->flush();
+    }
 
     /// Restore progress bar and progress table after data block.
     if (need_render_progress && tty_buf)
@@ -974,7 +990,8 @@ void ClientBase::onTotals(Block & block, ASTPtr parsed_query)
     if (local_format_error_happened)
         return;
     initOutputFormat(block, parsed_query);
-    output_format->setTotals(materializeBlock(block, !output_format->supportsSpecialSerializationKinds()));
+    if (output_format)
+        output_format->setTotals(materializeBlock(block, !output_format->supportsSpecialSerializationKinds()));
 }
 
 
@@ -983,7 +1000,8 @@ void ClientBase::onExtremes(Block & block, ASTPtr parsed_query)
     if (local_format_error_happened)
         return;
     initOutputFormat(block, parsed_query);
-    output_format->setExtremes(materializeBlock(block, !output_format->supportsSpecialSerializationKinds()));
+    if (output_format)
+        output_format->setExtremes(materializeBlock(block, !output_format->supportsSpecialSerializationKinds()));
 }
 
 
@@ -1043,7 +1061,7 @@ void ClientBase::onProfileInfo(const ProfileInfo & profile_info)
 void ClientBase::initOutputFormat(const Block & block, ASTPtr parsed_query)
 try
 {
-    if (!output_format)
+    if (!output_format && !partitioned_outfile)
     {
         output_buffer_canceled = false;
 
@@ -1055,7 +1073,10 @@ try
         }
 
         WriteBuffer * underlying_buf = nullptr;
-        if (!pager.empty() && !isEmbeeddedClient())
+        const auto * query_with_output = dynamic_cast<const ASTQueryWithOutput *>(parsed_query.get());
+        const bool partitioned = query_with_output && query_with_output->outfile_partition;
+
+        if (!partitioned && !pager.empty() && !isEmbeeddedClient())
         {
             if (SIG_ERR == signal(SIGPIPE, SIG_IGN))
                 throw ErrnoException(ErrorCodes::CANNOT_SET_SIGNAL_HANDLER, "Cannot set signal handler for SIGPIPE");
@@ -1111,13 +1132,16 @@ try
         /// format, it must not be overridden by the `default_format` setting fallback below.
         bool outfile_format_from_extension = false;
         String non_empty_appended_file;
+        String out_file;
+        auto compression_method = CompressionMethod::None;
+        UInt64 compression_level = 3;
+
         /// The query can specify output format or output file.
-        if (const auto * query_with_output = dynamic_cast<const ASTQueryWithOutput *>(parsed_query.get()))
+        if (query_with_output)
         {
             if (query_with_output->out_file && isEmbeeddedClient())
                 throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "Out files are disabled when you are running client embedded into server.");
 
-            String out_file;
             if (query_with_output->out_file)
             {
                 select_into_file = true;
@@ -1133,8 +1157,7 @@ try
                     compression_method_string = compression_method_node.value.safeGet<std::string>();
                 }
 
-                CompressionMethod compression_method = chooseCompressionMethod(out_file, compression_method_string);
-                UInt64 compression_level = 3;
+                compression_method = chooseCompressionMethod(partitioned ? String{} : out_file, compression_method_string);
 
                 if (query_with_output->compression_level)
                 {
@@ -1142,37 +1165,40 @@ try
                     compression_level_node.value.tryGet<UInt64>(compression_level);
                 }
 
-                auto flags = O_WRONLY | O_EXCL;
-
-                auto file_exists = fs::exists(out_file);
-                if (file_exists && query_with_output->isOutfileAppend())
-                    flags |= O_APPEND;
-                else if (file_exists && query_with_output->isOutfileTruncate())
-                    flags |= O_TRUNC;
-                else
-                    flags |= O_CREAT;
-
-                chassert(out_file_buf.get() == nullptr);
-
-                /// A canceled compression buffer or ForkWriteBuffer above cancels the file too.
-                auto file_buf = std::make_unique<CancellationReportingWriteBuffer<WriteBufferFromFile>>(
-                    output_buffer_canceled, out_file, DBMS_DEFAULT_BUFFER_SIZE, flags);
-                if ((flags & O_APPEND) && file_buf->size() > 0)
-                    non_empty_appended_file = out_file;
-
-                out_file_buf = wrapWriteBufferWithCompressionMethod(
-                    std::move(file_buf),
-                    compression_method,
-                    static_cast<int>(compression_level),
-                    /*zstd_window_log=*/ 0,
-                    client_context->getSettingsRef()[Setting::snappy_mode]
-                );
-
-                if (query_with_output->isIntoOutfileWithStdout())
+                if (!partitioned)
                 {
-                    select_into_file_and_stdout = true;
-                    out_file_buf = std::make_unique<ForkWriteBuffer>(ForkWriteBuffer::WriteBufferPtrs{std::move(out_file_buf),
-                        std::make_shared<WriteBufferToStdout>(stdout_fd, stdout_is_broken)});
+                    auto flags = O_WRONLY | O_EXCL;
+
+                    auto file_exists = fs::exists(out_file);
+                    if (file_exists && query_with_output->isOutfileAppend())
+                        flags |= O_APPEND;
+                    else if (file_exists && query_with_output->isOutfileTruncate())
+                        flags |= O_TRUNC;
+                    else
+                        flags |= O_CREAT;
+
+                    chassert(out_file_buf.get() == nullptr);
+
+                    /// A canceled compression buffer or ForkWriteBuffer above cancels the file too.
+                    auto file_buf = std::make_unique<CancellationReportingWriteBuffer<WriteBufferFromFile>>(
+                        output_buffer_canceled, out_file, DBMS_DEFAULT_BUFFER_SIZE, flags);
+                    if ((flags & O_APPEND) && file_buf->size() > 0)
+                        non_empty_appended_file = out_file;
+
+                    out_file_buf = wrapWriteBufferWithCompressionMethod(
+                        std::move(file_buf),
+                        compression_method,
+                        static_cast<int>(compression_level),
+                        /*zstd_window_log=*/ 0,
+                        client_context->getSettingsRef()[Setting::snappy_mode]
+                    );
+
+                    if (query_with_output->isIntoOutfileWithStdout())
+                    {
+                        select_into_file_and_stdout = true;
+                        out_file_buf = std::make_unique<ForkWriteBuffer>(ForkWriteBuffer::WriteBufferPtrs{std::move(out_file_buf),
+                            std::make_shared<WriteBufferToStdout>(stdout_fd, stdout_is_broken)});
+                    }
                 }
 
                 // We are writing to file, so default format is the same as in non-interactive mode.
@@ -1191,7 +1217,7 @@ try
                 if (boost::iequals(current_format, "Null") && parsed_query->as<ASTExplainQuery>() && ignore_null_for_explain)
                     current_format = default_output_format;
             }
-            else if (query_with_output->out_file)
+            else if (query_with_output->out_file && !partitioned)
             {
                 auto format_name = FormatFactory::instance().tryGetFormatFromFileName(out_file);
                 if (format_name)
@@ -1231,7 +1257,7 @@ try
         bool extras_into_stdout = need_render_progress || logs_into_stdout;
         bool select_only_into_file = select_into_file && !select_into_file_and_stdout;
 
-        if (!out_file_buf && default_output_compression_method != CompressionMethod::None)
+        if (!partitioned && !out_file_buf && default_output_compression_method != CompressionMethod::None)
             out_file_buf = wrapWriteBufferWithCompressionMethod(
                 out_buf, default_output_compression_method, 3, 0, client_context->getSettingsRef()[Setting::snappy_mode]);
 
@@ -1256,6 +1282,14 @@ try
         {
             format_settings.pretty.squash_consecutive_ms = 0;
             format_settings.pretty.squash_max_wait_ms = 0;
+        }
+
+        if (partitioned)
+        {
+            partitioned_outfile = std::make_unique<PartitionedOutfile>(
+                out_file, block, query_with_output->outfile_partition->column, current_format, compression_method,
+                static_cast<int>(compression_level), client_context->getSettingsRef()[Setting::snappy_mode], client_context, format_settings);
+            return;
         }
 
         if (!non_empty_appended_file.empty()
@@ -1799,6 +1833,20 @@ std::optional<Settings> ClientBase::settingsWithoutCompatibilityDerived() const
 
 void ClientBase::processOrdinaryQuery(String query, ASTPtr parsed_query)
 {
+    const auto * output_query = dynamic_cast<const ASTQueryWithOutput *>(parsed_query.get());
+    const bool partitioned = output_query && output_query->outfile_partition;
+    SCOPE_EXIT({ partitioned_outfile.reset(); });
+
+    if (partitioned)
+    {
+        const auto & partition = *output_query->outfile_partition;
+        Tokens tokens(query.data(), query.data() + query.size());
+        const auto start = static_cast<size_t>(tokens[0].begin - query.data());
+        if (start + partition.clause_end > query.size())
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Invalid partitioned INTO OUTFILE clause range");
+        query.replace(start + partition.clause_begin, partition.clause_end - partition.clause_begin, " ");
+    }
+
     /// Rewrite query only when we have query parameters.
     /// Note that if query is rewritten, comments in query are lost.
     /// But the user often wants to see comments in server logs, query log, processlist, etc.
@@ -1812,7 +1860,19 @@ void ClientBase::processOrdinaryQuery(String query, ASTPtr parsed_query)
 
         /// Get new query after substitutions.
         if (visitor.getNumberOfReplacedParameters())
-            query = parsed_query->formatWithSecretsOneLine();
+        {
+            auto outgoing_ast = parsed_query;
+            if (partitioned)
+            {
+                outgoing_ast = parsed_query->clone();
+                auto & output = dynamic_cast<ASTQueryWithOutput &>(*outgoing_ast);
+                output.reset(output.out_file);
+                output.reset(output.compression);
+                output.reset(output.compression_level);
+                output.outfile_partition.reset();
+            }
+            query = outgoing_ast->formatWithSecretsOneLine();
+        }
         chassert(!query.empty());
     }
 
@@ -1845,6 +1905,14 @@ void ClientBase::processOrdinaryQuery(String query, ASTPtr parsed_query)
 
             const auto & out_file_node = query_with_output->out_file->as<ASTLiteral &>();
             out_file = out_file_node.value.safeGet<std::string>();
+
+            if (partitioned)
+            {
+                if (query_with_output->isOutfileAppend() || query_with_output->isOutfileTruncate() || query_with_output->isIntoOutfileWithStdout())
+                    throw Exception(ErrorCodes::BAD_ARGUMENTS, "Partitioned INTO OUTFILE does not support APPEND, TRUNCATE, or AND STDOUT");
+                if (out_file.empty() || out_file.find('\0') != String::npos)
+                    throw Exception(ErrorCodes::BAD_ARGUMENTS, "Partitioned INTO OUTFILE requires a non-empty directory path without NUL bytes");
+            }
 
             if (query_with_output->isOutfileTruncate() && fs::is_regular_file(out_file))
             {
@@ -1888,7 +1956,7 @@ void ClientBase::processOrdinaryQuery(String query, ASTPtr parsed_query)
                 compression_method_string = compression_method_node.value.safeGet<std::string>();
             }
 
-            CompressionMethod compression_method = chooseCompressionMethod(out_file, compression_method_string);
+            CompressionMethod compression_method = chooseCompressionMethod(partitioned ? String{} : out_file, compression_method_string);
             UInt64 compression_level = 3;
 
             if (query_with_output->isOutfileAppend() && query_with_output->isOutfileTruncate())
@@ -1919,7 +1987,17 @@ void ClientBase::processOrdinaryQuery(String query, ASTPtr parsed_query)
                         range.second);
             }
 
-            if (fs::exists(out_file))
+            if (partitioned)
+            {
+                std::error_code error;
+                if (!fs::create_directory(out_file, error))
+                {
+                    if (!error || error == std::errc::file_exists)
+                        throw Exception(ErrorCodes::FILE_ALREADY_EXISTS, "Partitioned INTO OUTFILE directory '{}' already exists", out_file);
+                    throw Exception(ErrorCodes::CANNOT_CREATE_DIRECTORY, "Cannot create partitioned INTO OUTFILE directory '{}': {}", out_file, error.message());
+                }
+            }
+            else if (fs::exists(out_file))
             {
                 if (!query_with_output->isOutfileAppend() && !query_with_output->isOutfileTruncate())
                 {
@@ -1933,7 +2011,8 @@ void ClientBase::processOrdinaryQuery(String query, ASTPtr parsed_query)
     }
 
     const auto & settings = client_context->getSettingsRef();
-    const Int32 signals_before_stop = settings[Setting::partial_result_on_first_cancel] ? 2 : 1;
+    const bool partial_result_on_first_cancel = !partitioned && settings[Setting::partial_result_on_first_cancel];
+    const Int32 signals_before_stop = partial_result_on_first_cancel ? 2 : 1;
 
     /// `query` may have been rewritten from JSON to SQL above; pin the transport dialect to match
     /// before sending so the server parses it the same way the client did. Must run before
@@ -1986,11 +2065,21 @@ void ClientBase::processOrdinaryQuery(String query, ASTPtr parsed_query)
                     cleanupTempFile(parsed_query, out_file);
 
                 // We still want to attempt to process whatever we already received or can receive (socket receive buffer can be not empty)
-                receiveResult(parsed_query, signals_before_stop, settings[Setting::partial_result_on_first_cancel]);
+                receiveResult(parsed_query, signals_before_stop, partial_result_on_first_cancel);
                 throw;
             }
 
-            receiveResult(parsed_query, signals_before_stop, settings[Setting::partial_result_on_first_cancel]);
+            receiveResult(parsed_query, signals_before_stop, partial_result_on_first_cancel);
+
+            if (partitioned && !have_error && !cancelled)
+            {
+                if (query_interrupt_handler.cancelled())
+                    cancelled = true;
+                else if (!partitioned_outfile)
+                    throw Exception(ErrorCodes::LOGICAL_ERROR, "Missing result schema for partitioned INTO OUTFILE");
+                else
+                    cancelled = !partitioned_outfile->finish([this] { return query_interrupt_handler.cancelled(); });
+            }
 
             if (!out_file_if_truncated.empty())
             {

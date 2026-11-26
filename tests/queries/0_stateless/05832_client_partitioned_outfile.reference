@@ -1,0 +1,12 @@
+42
+mixed blocks and writer eviction
+single partition after aggregation, sorting, and LIMIT
+empty result
+invalid partitioned exports rejected
+write failure leaves no manifest
+number
+0
+1
+2
+3
+4

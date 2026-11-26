@@ -13,14 +13,16 @@ class ParserQueryWithOutput : public IParserBase
 protected:
     const char * end;
     bool allow_settings_after_format_in_insert;
+    bool allow_partitioned_outfile;
 
     [[nodiscard]] const char * getName() const override { return "Query with output"; }
     bool parseImpl(Pos & pos, ASTPtr & node, Expected & expected) override;
 
 public:
-    explicit ParserQueryWithOutput(const char * end_, bool allow_settings_after_format_in_insert_ = false)
+    explicit ParserQueryWithOutput(const char * end_, bool allow_settings_after_format_in_insert_ = false, bool allow_partitioned_outfile_ = false)
         : end(end_)
         , allow_settings_after_format_in_insert(allow_settings_after_format_in_insert_)
+        , allow_partitioned_outfile(allow_partitioned_outfile_)
     {}
 
     [[nodiscard]] std::map<String, Documentation> getDocumentation() const override;

@@ -1,4 +1,5 @@
 #include <Parsers/ASTQueryWithOutput.h>
+#include <IO/WriteHelpers.h>
 
 #include <Common/SipHash.h>
 #include <Parsers/ASTIdentifier.h>
@@ -107,6 +108,8 @@ void ASTQueryWithOutput::updateTreeHashImpl(SipHash & hash_state, bool ignore_al
     hash_state.update(isOutfileAppend());
     hash_state.update(isOutfileTruncate());
     hash_state.update(isIntoOutfileWithStdout());
+    if (outfile_partition)
+        hash_state.update(outfile_partition->column);
     IAST::updateTreeHashImpl(hash_state, ignore_aliases);
 }
 
@@ -114,6 +117,7 @@ void ASTQueryWithOutput::cloneOutputOptions(ASTQueryWithOutput & cloned) const
 {
     /// Clone the output options in the canonical order so that the cloned children
     /// match those of a freshly parsed AST (see `output_option_members`).
+    cloned.outfile_partition = outfile_partition;
     for (auto member : output_option_members)
         if (this->*member)
             cloned.set(cloned.*member, (this->*member)->clone());
@@ -141,6 +145,11 @@ void ASTQueryWithOutput::formatImpl(WriteBuffer & ostr, const FormatSettings & s
     {
         ostr << s.nl_or_ws << indent_str << "INTO OUTFILE ";
         out_file->format(ostr, s, state, frame);
+        if (outfile_partition)
+        {
+            ostr << " PARTITION BY ";
+            writeBackQuotedString(outfile_partition->column, ostr);
+        }
 
         if (isOutfileAppend())
             ostr << " APPEND";
@@ -178,6 +187,7 @@ bool ASTQueryWithOutput::resetOutputASTIfExist(IAST & ast)
     /// FIXME: try to prettify this cast using `as<>()`
     if (auto * ast_with_output = dynamic_cast<ASTQueryWithOutput *>(&ast))
     {
+        ast_with_output->outfile_partition.reset();
         ast_with_output->reset(ast_with_output->out_file);
         ast_with_output->reset(ast_with_output->format_ast);
         ast_with_output->reset(ast_with_output->settings_ast);

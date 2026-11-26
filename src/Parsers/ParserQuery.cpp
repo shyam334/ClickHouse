@@ -104,7 +104,7 @@ static bool parseGrantOrDropAccessEntityQuery(IParser::Pos & pos, ASTPtr & node,
 bool ParserQuery::parseImpl(Pos & pos, ASTPtr & node, Expected & expected)
 {
     /// QueryWithOutput includes SELECT, SELECT with UNION ALL, SHOW, and similar:
-    ParserQueryWithOutput query_with_output_p(end, allow_settings_after_format_in_insert);
+    ParserQueryWithOutput query_with_output_p(end, allow_settings_after_format_in_insert, allow_partitioned_outfile);
 
     ParserInsertQuery insert_p(end, allow_settings_after_format_in_insert);
     ParserUseQuery use_p;
@@ -166,7 +166,8 @@ bool ParserQuery::parseImpl(Pos & pos, ASTPtr & node, Expected & expected)
     }
 #endif
 
-    if (res && allow_in_parallel_with)
+    const auto * query_with_output = res && allow_partitioned_outfile ? dynamic_cast<const ASTQueryWithOutput *>(node.get()) : nullptr;
+    if (res && allow_in_parallel_with && !(query_with_output && query_with_output->outfile_partition))
     {
         ParserQuery subquery_p{end, allow_settings_after_format_in_insert, implicit_select};
         subquery_p.allow_in_parallel_with = false;
