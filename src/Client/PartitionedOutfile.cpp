@@ -1,14 +1,22 @@
 #include <Client/PartitionedOutfile.h>
 
+#include <algorithm>
 #include <fcntl.h>
+#include <unordered_set>
+
+#include <boost/algorithm/string/case_conv.hpp>
 
 #include <Columns/ColumnConst.h>
 #include <Columns/ColumnsNumber.h>
 #include <Columns/ColumnSparse.h>
 #include <Common/Base64.h>
+#include <Common/DateLUT.h>
+#include <Common/DateLUTImpl.h>
 #include <Common/assert_cast.h>
 #include <Common/atomicRename.h>
 #include <Common/Exception.h>
+#include <Common/isValidUTF8.h>
+#include <Core/Settings.h>
 #include <DataTypes/IDataType.h>
 #include <DataTypes/Serializations/ISerialization.h>
 #include <Formats/FormatFactory.h>
@@ -21,11 +29,15 @@
 
 namespace DB
 {
+namespace Setting
+{
+    extern const SettingsChar format_csv_delimiter;
+}
+
 namespace ErrorCodes
 {
     extern const int BAD_ARGUMENTS;
     extern const int LIMIT_EXCEEDED;
-    extern const int UNKNOWN_FORMAT;
 }
 
 namespace
@@ -33,6 +45,21 @@ namespace
 constexpr size_t max_open_writers = 16;
 constexpr size_t max_partitions = 1024;
 constexpr size_t max_parts = 16384;
+constexpr std::string_view csv_formats[] = {"csv", "csvwithnames", "csvwithnamesandtypes"};
+constexpr std::string_view tsv_formats[] = {
+    "tsv", "tsvwithnames", "tsvwithnamesandtypes",
+    "tabseparated", "tabseparatedwithnames", "tabseparatedwithnamesandtypes"};
+
+bool isCSV(std::string_view name)
+{
+    return std::ranges::find(csv_formats, name) != std::end(csv_formats);
+}
+
+void validateManifestText(std::string_view value)
+{
+    if (!UTF8::isValidUTF8(reinterpret_cast<const UInt8 *>(value.data()), value.size()))
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Partitioned INTO OUTFILE requires UTF-8 column names and type names");
+}
 
 size_t resolveKeyPosition(const Block & header, const String & name)
 {
@@ -73,29 +100,49 @@ struct PartitionedOutfile::Writer
 PartitionedOutfile::PartitionedOutfile(
     std::filesystem::path directory_,
     const Block & header_,
-    const String & column,
+    const String & key_name,
     String format_,
     CompressionMethod compression_,
     int compression_level_,
     SnappyMode snappy_mode_,
-    ContextPtr context_,
-    FormatSettings format_settings_)
+    ContextPtr context_)
     : directory(std::move(directory_))
     , header(header_.cloneEmpty())
-    , key_position(resolveKeyPosition(header, column))
+    , key_position(resolveKeyPosition(header, key_name))
     , format(std::move(format_))
     , compression(compression_)
     , compression_level(compression_level_)
     , snappy_mode(snappy_mode_)
     , context(std::move(context_))
-    , format_settings(std::move(format_settings_))
 {
-    if (!FormatFactory::instance().isOutputFormat(format))
-        throw Exception(ErrorCodes::UNKNOWN_FORMAT, "Unknown output format '{}'", format);
+    const auto normalized_format = boost::to_lower_copy(format);
+    const bool csv = isCSV(normalized_format);
+    const bool json = normalized_format == "json";
+    if (!csv && !json && std::ranges::find(tsv_formats, normalized_format) == std::end(tsv_formats))
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "Partitioned INTO OUTFILE does not support format '{}'. Use CSV, TSV, their header variants, or JSON", format);
 
-    /// Avoid background formatting for formats which can squash blocks on a timer.
-    format_settings.pretty.squash_consecutive_ms = 0;
-    format_settings.pretty.squash_max_wait_ms = 0;
+    std::unordered_set<std::string_view> names;
+    for (const auto & column : header)
+    {
+        validateManifestText(column.name);
+        validateManifestText(column.type->getName());
+        if (json && !names.emplace(column.name).second)
+            throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                "Partitioned INTO OUTFILE with JSON requires unique result column names. Column '{}' is repeated", column.name);
+    }
+
+    /// Use the default serialization settings so readers can reconstruct them from the manifest.
+    static const Settings default_settings;
+    format_settings = getFormatSettings(context, default_settings);
+    if (csv)
+    {
+        const char delimiter = context->getSettingsRef()[Setting::format_csv_delimiter];
+        if (delimiter < '!' || delimiter > '~' || delimiter == '"' || delimiter == '\'')
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Partitioned INTO OUTFILE requires a printable, non-whitespace CSV delimiter other than a quote");
+        format_settings.csv.delimiter = delimiter;
+        format_settings.csv.tuple_delimiter = delimiter;
+    }
 }
 
 PartitionedOutfile::~PartitionedOutfile() = default;
@@ -266,6 +313,20 @@ bool PartitionedOutfile::finish(const std::function<bool()> & cancelled)
     write_string(format);
     manifest << ",\n  \"compression\":";
     write_string(compression == CompressionMethod::None ? "none" : toContentEncodingName(compression));
+    if (compression == CompressionMethod::Snappy)
+    {
+        manifest << ",\n  \"compression_settings\":{\"snappy_mode\":";
+        write_string(snappy_mode == SnappyMode::Framed ? "framed" : "basic");
+        manifest << '}';
+    }
+    manifest << ",\n  \"format_settings\":{\"session_timezone\":";
+    write_string(DateLUT::instance().getTimeZone());
+    if (isCSV(boost::to_lower_copy(format)))
+    {
+        manifest << ",\"format_csv_delimiter\":";
+        write_string(std::string_view(&format_settings.csv.delimiter, 1));
+    }
+    manifest << '}';
     manifest << ",\n  \"partition_column\":";
     write_string(header.getByPosition(key_position).name);
     manifest << ",\n  \"partition_key_encoding\":\"clickhouse-binary-base64\",\n  \"schema\":[";

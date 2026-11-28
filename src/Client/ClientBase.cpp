@@ -1253,11 +1253,19 @@ try
         if (has_vertical_output_suffix)
             current_format = "Vertical";
 
+        if (partitioned)
+        {
+            partitioned_outfile = std::make_unique<PartitionedOutfile>(
+                out_file, block, query_with_output->outfile_partition->column, current_format, compression_method,
+                static_cast<int>(compression_level), client_context->getSettingsRef()[Setting::snappy_mode], client_context);
+            return;
+        }
+
         bool logs_into_stdout = server_logs_file == "-";
         bool extras_into_stdout = need_render_progress || logs_into_stdout;
         bool select_only_into_file = select_into_file && !select_into_file_and_stdout;
 
-        if (!partitioned && !out_file_buf && default_output_compression_method != CompressionMethod::None)
+        if (!out_file_buf && default_output_compression_method != CompressionMethod::None)
             out_file_buf = wrapWriteBufferWithCompressionMethod(
                 out_buf, default_output_compression_method, 3, 0, client_context->getSettingsRef()[Setting::snappy_mode]);
 
@@ -1282,14 +1290,6 @@ try
         {
             format_settings.pretty.squash_consecutive_ms = 0;
             format_settings.pretty.squash_max_wait_ms = 0;
-        }
-
-        if (partitioned)
-        {
-            partitioned_outfile = std::make_unique<PartitionedOutfile>(
-                out_file, block, query_with_output->outfile_partition->column, current_format, compression_method,
-                static_cast<int>(compression_level), client_context->getSettingsRef()[Setting::snappy_mode], client_context, format_settings);
-            return;
         }
 
         if (!non_empty_appended_file.empty()

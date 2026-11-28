@@ -63,6 +63,8 @@ gzip -dc daily-export/partition-0-part-0
 
 The destination must not already exist. `APPEND`, `TRUNCATE`, and `AND STDOUT` are unavailable in this mode. Format selection uses `FORMAT` or the client's output format settings. The directory name does not imply a file format or compression codec. Use `COMPRESSION` to compress each part independently.
 
+Partitioned exports support `CSV`, `TSV` (also named `TabSeparated`), their `WithNames` and `WithNamesAndTypes` variants, and `JSON`. These formats stream rows without accumulating a row group per writer. A `JSON` export requires unique column names. Values follow the selected format's normal serialization rules, using default format settings. The manifest records the effective `session_timezone` under `format_settings`. CSV also accepts a printable ASCII `format_csv_delimiter` other than a space or quote and records it in the same object. For Snappy, the manifest records `snappy_mode` under `compression_settings`. Apply those recorded settings when reading the parts.
+
 The client can keep 16 writers open. When it needs another writer, it closes the least recently used one. If that partition receives more rows, the client opens a new numbered part. Exports are limited to 1,024 distinct keys and 16,384 parts. Each part has its own format headers and footers where applicable. Readers should assume no global order across parts.
 
 Use `manifest.json` as the completion signal. The client publishes it after a successful query and after all parts have been finalized. Empty results publish a manifest with the schema and an empty parts list. A failed or cancelled export may leave part files in the directory without a success manifest.

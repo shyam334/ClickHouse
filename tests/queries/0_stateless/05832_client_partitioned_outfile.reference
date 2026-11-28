@@ -3,7 +3,11 @@ mixed blocks and writer eviction
 single partition after aggregation, sorting, and LIMIT
 empty result
 invalid partitioned exports rejected
-write failure leaves no manifest
+write and finalization failures leave no manifest
+CSV readback using manifest settings
+part limit leaves no manifest
+cancellation leaves no manifest
+publication failure preserves the destination
 number
 0
 1

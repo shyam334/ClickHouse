@@ -21,13 +21,12 @@ public:
     PartitionedOutfile(
         std::filesystem::path directory_,
         const Block & header_,
-        const String & column,
+        const String & key_name,
         String format_,
         CompressionMethod compression_,
         int compression_level_,
         SnappyMode snappy_mode_,
-        ContextPtr context_,
-        FormatSettings format_settings_);
+        ContextPtr context_);
     ~PartitionedOutfile();
 
     void write(const Block & block);
